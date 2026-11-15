@@ -70,7 +70,12 @@ memory/
     unsorted.yaml       归不进去的兜底
   .archive/             旧的 facts.yaml 归档（移动过来，不删）
   log/YYYY-MM-DD.json   整理日志（追加式）
-  .sessions.json        已处理会话台账
+  .sessions.json        已处理会话台账（v2：记每场的事件数与末事件时间快照，没新事件的会话不再进模型）
+  details/              会话原文级细节（派生材料，按保留期清理）
+    _index.yaml         细节索引：ref → 会话、标题、事件数、被查次数
+    <日期>/<ref>.md     一场会话的原文沉淀（只追加；ref 形如 2026-11-16-1）
+                        只渲染 用户/助手/工具调用四类事件；其余类型在文件末尾以
+                        <!-- 未收录事件类型：… --> 注释列出，不静默吞掉
 ```
 
 一条事实：
@@ -92,10 +97,12 @@ memory/
 ## 安装
 
 ```bash
-dsh plugin --profile <你的profile> add <包路径 / 包名>
+dsh plugin --profile <你的profile> add dsh-memory-kg
 ```
 
-装上后六个工具立即可用。夜间自动整理需要 profile 里存在 `schedule` 服务
+> npm 上 `dsh-memory` 已被他人占用，本包名为 `dsh-memory-kg`；仓库名保持 `dsh-memory`。
+
+装上后七个工具立即可用。夜间自动整理需要 profile 里存在 `schedule` 服务
 （如 `dsh-experimental-schedule-bundle`）；没有的话手动整理一样能用。
 
 **不需要配 API key 或代理。** 整理走宿主自己的模型服务（`ctx.llm`），
@@ -104,7 +111,17 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 
 ### 配置
 
-在 profile 的 `cordis.patch.yml` 里覆盖：
+在 profile 的 `cordis.patch.yml` 里**按 id 覆盖**：
+
+```yaml
+- id: dsh-memory-kg
+  config:
+    detail_retain_days: 60
+```
+
+> ⚠️ **别用 `- insert:` 再注册一次。** 插件装好后自己已经注册了（bundle 的 patch），
+> 再 insert 会变成两个实例，只有先注册的那个生效——**insert 上的 `config` 会被静默忽略**，
+> 表现是"改了配置但行为没变"。要改配置就用上面的 id 定向覆盖。
 
 | 配置项 | 默认 | 说明 |
 |---|---|---|
@@ -118,6 +135,9 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 | `enable_shard` | `true` | 完全关闭分片 |
 | `enable_schedule` | `true` | 关掉自动注册夜间任务 |
 | `organizer_session` | `memory-organizer` | 整理专用会话 id |
+| `enable_detail` | `true` | 关掉细节层沉淀（`details/` 不读不写，`memory_detail` 返回"细节层已关闭"） |
+| `detail_retain_days` | `30` | 细节文档保留天数；`0` = 永不清理（被查豁免依旧成立） |
+| `detail_tool_result_max_chars` | `800` | 单条工具结果收进细节的字数上限 |
 
 ---
 
@@ -131,6 +151,7 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 | `memory_candidate` | 记一条待确认的线索 |
 | `memory_promote` | 把线索升格成正式事实 |
 | `memory_organize` | 整理一次；`dry_run` 只报告不落盘，`reshard` 重排已有分片 |
+| `memory_detail` | 按 ref / 会话 id / 关键词回查会话原文级细节（纯本地读） |
 
 ---
 
@@ -139,10 +160,11 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 顺序固定：
 
 1. 归并同义的待确认线索（多余的标 `merged` 保留，不删）
-2. 扫最近几场会话，按 **id** 剔掉整理会话自身和子 agent 会话
-3. 把会话摘录 + 现有事实 + 现有候选 + 当前简报交给模型，要一份 JSON
-4. 落地：事实追加版本、候选去重后新增、简报换新（旧的归档）
-5. 事实超阈值时分片
+2. 清理细节层：超过 30 天、且从未被查过的派生文档删掉（每次删除写 `detail_cleanup` 日志）
+3. 扫最近几场会话，按 **id** 剔掉整理会话自身和子 agent 会话；快照没变的会话不进模型
+4. 把会话摘录 + 现有事实 + 现有候选 + 当前简报 + 细节索引交给模型，要一份 JSON
+5. 落地：事实追加版本、候选去重后新增、简报换新（旧的归档）、会话原文追加沉淀进 `details/`
+6. 事实超阈值时分片
 
 **它不会做的事**（有负面清单约束）：
 
@@ -152,7 +174,8 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 - 模型输出解析不了就什么都不写，宁可不记，不编造
 
 所有更新都是只增不删：旧简报进 `log/` 归档，旧事实版本留在 `history`，
-被合并的候选标 `merged` 仍可见。代码里没有删除历史条目的路径。
+被合并的候选标 `merged` 仍可见。**没有任何删除记忆本体（facts/brief/candidates/log）的路径**；
+唯一的删除路径是派生细节层（`details/`）的按保留期清理，且每次删除都写日志。
 
 ---
 
@@ -168,19 +191,16 @@ dsh plugin --profile <你的profile> add <包路径 / 包名>
 
 ## 已知限制
 
-### L4 摘要只存结论，细节回不去
+### 细节回查（已实现）
 
-简报是压缩过的——**它记得"做了什么"，但不记得"为什么那样做"**。
+摘要记得"做了什么"，细节层记得"为什么那样做"。整理时把会话**原文级**沉淀进 `details/<日期>/<ref>.md`，
+简报里的关键判断后面跟着 `→ 细节：<ref>` 指针；模型用 `memory_detail { ref }` 按指针翻原文，
+系统提示的「可回查的细节」索引由代码追加（不依赖模型自觉）。
 
-干完一段活，那 100 多步的判断过程会被压成几行。下次遇到同类任务，它能想起"上次做过"，但想不起"上次那个坑是怎么绕的"。
-
-**这个需求是它自己在真机上提的**（原文和截图在 [`docs/field-notes/`](docs/field-notes/)）：
-
-> 「干完活，这段经历就压缩成几行摘要，**细节全丢了**。下一代要是能记住'上次那个 docx **为什么**那样排''那次点击**为什么**没反应'，会比多两个工具管用得多。」
-
-想好的方向是**摘要里留指针，细节沉淀到原文**，再给模型一个工具去翻。但还没做——原因和判据记在 [TODO.md 第 8 条](TODO.md)。
-
-> 顺手能做的活，欢迎认领。
+- 细节文档**只追加**：会话继续聊了，新内容接在末尾，旧段落逐字不动
+- 工具调用带**结果**（按 callId 并回它的调用段），报错的标 `结果（失败）：`；调用在上一窗口的孤儿结果单独成段标 `结果（callId …）`
+- 被查过的文档（`queried_count > 0`）清理时**豁免**——有人真的回去看过，说明它有用
+- 30 天前、从未被查过的派生文档清掉；每次删除写 `detail_cleanup` 日志；facts/brief/candidates/log 一个字节不动
 
 ### 断档不可感知
 

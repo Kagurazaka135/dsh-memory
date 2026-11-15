@@ -1,5 +1,5 @@
 /**
- * 六只记忆工具（§5 + memory_organize）：
+ * 七只记忆工具（§5 + memory_organize + memory_detail）：
  *
  *   memory_brief     读 L4 摘要（会话开始 / 需要时调）
  *   memory_recall    查 L3（关键词 / 标签），返回命中事实含版本历史
@@ -7,12 +7,15 @@
  *   memory_candidate 记一条 L2 待升格候选
  *   memory_promote   把候选升格为 L3（人工确认后调）
  *   memory_organize  立刻跑一次夜间整理（schedule 到点提示的就是它；dry_run 只报告不落盘）
+ *   memory_detail    按 ref / 关键词回查会话原文级细节（纯本地读，不调模型）
  */
 import { defineTool, type ToolRunContext } from './define-tool.ts'
 import type { MemoryConfig } from './config.ts'
 import { localDate, runOrganize } from './organize.ts'
+import { detailIndexBlock } from './prompt.ts'
 import {
-  addCandidate, candidateKey, ensureDirs, readBrief, readCandidates, readFacts, readFactsForQuery, resolvePaths,
+  addCandidate, candidateKey, cachedDetailEntries, ensureDirs, isValidDetailRef, readBrief, readCandidates,
+  readDetail, readDetailIndex, readFacts, readFactsForQuery, resolvePaths, searchDetails, touchDetail,
   upsertFact, writeCandidates, writeFacts, type FactRecord, type MemoryPaths,
 } from './store.ts'
 import { hostBundle } from './host.ts'
@@ -49,7 +52,32 @@ const TOOL_NAMES = {
   candidate: 'memory_candidate',
   promote: 'memory_promote',
   organize: 'memory_organize',
+  detail: 'memory_detail',
 } as const
+
+/** memory_detail 返回的固定尾注：细节是派生材料，不是 L3 事实。 */
+const DETAIL_DISCLAIMER = '（这是派生细节，不是 L3 事实；复核依据用它，别当现值。）'
+
+/** 找不到 ref 时列出最近 5 个可用 ref，帮模型自己纠错。 */
+function availableRefsHint(entries: readonly { ref: string; title: string }[]): string {
+  if (entries.length === 0) return '（细节层目前是空的：还没有任何会话被沉淀成细节文档。）'
+  const recent = entries.slice(-5).map(entry => `${entry.ref} ·「${entry.title}」`).join('、')
+  return `可用的 ref（最近 ${Math.min(5, entries.length)} 个）：${recent}。`
+}
+
+/** ref 读到后的统一出参：截断标注 + 查询打标 + 派生材料尾注。 */
+async function readDetailByRef(paths: MemoryPaths, ref: string, limit: number): Promise<{ ok: boolean; message: string }> {
+  const text = await readDetail(paths, ref)
+  if (text === undefined) {
+    const entries = cachedDetailEntries() ?? await readDetailIndex(paths)
+    return { ok: false, message: `没有这个 ref（${ref}）。${availableRefsHint(entries)}` }
+  }
+  await touchDetail(paths, ref, Date.now())
+  const body = text.length > limit
+    ? `${text.slice(0, limit)}\n…（全文 ${text.length} 字，已截断；用 query 精确过滤）`
+    : text
+  return { ok: true, message: `${body}\n\n${DETAIL_DISCLAIMER}` }
+}
 
 export function registerMemoryTools(ctx: unknown, deps: ToolDeps): void {
   const tools = (ctx as { tools?: { register: (tool: unknown) => unknown } }).tools
@@ -90,7 +118,7 @@ export function registerMemoryTools(ctx: unknown, deps: ToolDeps): void {
       }
       return {
         ok: true, facts: facts.length, candidates_pending: pending,
-        message: `${brief.trim()}\n\n---\n（L3 事实 ${facts.length} 条 · 待升格候选 ${pending} 条；查具体事实用 memory_recall）`,
+        message: `${brief.trim()}\n\n---\n（L3 事实 ${facts.length} 条 · 待升格候选 ${pending} 条；查具体事实用 memory_recall）${detailIndexBlock(deps.config)}`,
       }
     },
   }))
@@ -353,7 +381,8 @@ export function registerMemoryTools(ctx: unknown, deps: ToolDeps): void {
         lines.push('（可能原因：本地 broker 未开、模型名不对、响应不可解析。修复后重试即可。）')
       } else {
         const prefix = dryRun ? '[dry-run] ' : ''
-        lines.push(`${prefix}整理完成（${result.date}）：扫描会话 ${result.sessionsScanned} 场${dryRun ? '' : ''}`)
+        const skipNote = result.sessionsSkipped > 0 ? `，快照未变跳过 ${result.sessionsSkipped} 场` : ''
+        lines.push(`${prefix}整理完成（${result.date}）：扫描会话 ${result.sessionsScanned} 场${skipNote}${dryRun ? '' : ''}`)
         lines.push(`- L3 新建 ${result.factsCreated.length} 条${result.factsCreated.length ? `（${result.factsCreated.join(', ')}）` : ''}`)
         lines.push(`- L3 追加版本 ${result.factsVersioned.length} 条${result.factsVersioned.length ? `（${result.factsVersioned.join(', ')}）` : ''}`)
         lines.push(`- L2 新候选 ${result.candidatesAdded} 条`)
@@ -366,6 +395,64 @@ export function registerMemoryTools(ctx: unknown, deps: ToolDeps): void {
       }
       for (const note of result.notes) lines.push(`- 提示：${note}`)
       return { ok: result.ok, dry_run: dryRun, message: lines.join('\n') }
+    },
+  }))
+
+  // ---------- memory_detail ----------
+  tools.register(defineTool({
+    name: TOOL_NAMES.detail,
+    description:
+      '回查某场会话的原文级细节（用户原话、助手正文、工具调用与结果）——按 ref（见「可回查的细节」索引）整篇取，或按关键词在细节层里搜。想知道"当时为什么那么做"的完整理由、摘要里只有结论需要过程时调它。纯本地读，不调模型。返回的是派生细节，不是 L3 事实。',
+    parameters: {
+      ref: { type: 'string', description: '细节文档的 ref（如 2026-11-16-1；格式 YYYY-MM-DD-N，见「可回查的细节」索引）' },
+      session: { type: 'string', description: '会话 id（ref 的替代写法；自动映射到该会话最新的细节文档）' },
+      query: { type: 'string', description: '关键词；在细节层里搜索，返回带 ref 的摘录（前后各留 1 行上下文）' },
+      limit: { type: 'number', description: '整篇返回时最多返回多少字（默认 4000，上限 12000）' },
+    },
+    output: {
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { ok: { type: 'boolean', required: true }, message: { type: 'string', required: true } },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.message }],
+    },
+    async execute(args: { ref?: string; session?: string; query?: string; limit?: number }) {
+      if (deps.config.enable_detail === false) {
+        return { ok: false, message: '细节层已关闭（enable_detail: false）。' }
+      }
+      await ensureDirs(deps.paths)
+      const limit = Math.min(Math.max(args.limit ?? 4000, 200), 12000)
+
+      // ref / session → 整篇返回（超过 limit 截断并标明）
+      const refInput = args.ref?.trim() ?? ''
+      if (refInput !== '') {
+        if (!isValidDetailRef(refInput)) {
+          // 格式不对直接拒——绝不把用户输入拼进文件路径
+          return { ok: false, message: `ref 格式不对（应为 YYYY-MM-DD-N，如 2026-11-16-1）。${DETAIL_DISCLAIMER}` }
+        }
+        return readDetailByRef(deps.paths, refInput, limit)
+      }
+      const sessionInput = args.session?.trim() ?? ''
+      if (sessionInput !== '') {
+        const entries = cachedDetailEntries() ?? await readDetailIndex(deps.paths)
+        const hit = [...entries].reverse().find(entry => entry.session_id === sessionInput)
+        if (hit === undefined) {
+          return { ok: false, message: `没有会话 ${sessionInput} 的细节文档。${availableRefsHint(entries)}` }
+        }
+        return readDetailByRef(deps.paths, hit.ref, limit)
+      }
+
+      // query → 在细节层里搜
+      const query = args.query?.trim() ?? ''
+      if (query === '') {
+        return { ok: false, message: '给 ref（按指针取整篇）、session（按会话 id）或 query（关键词搜索）之一。' }
+      }
+      const hits = await searchDetails(deps.paths, query, 8)
+      if (hits.length === 0) {
+        return { ok: false, message: `细节层里没有「${query}」的命中（0 命中 ≠ 从未记录，试试更独特的词，或按索引里的 ref 取整篇）。${DETAIL_DISCLAIMER}` }
+      }
+      const body = hits.map(hit => `【${hit.ref}】${hit.excerpt}`).join('\n\n')
+      return { ok: true, message: `${body}\n\n${DETAIL_DISCLAIMER}` }
     },
   }))
 }

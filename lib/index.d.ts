@@ -1,7 +1,8 @@
 /**
  * dsh-memory —— DeepSeek Harness 分层记忆插件（L3 版本化事实 + L4 摘要 + 夜间整理）。
  *
- * 挂载：profile 的 cordis.patch.yml `- insert: { id: dsh-memory, name: 'dsh-memory' }`。
+ * 挂载：本包自带的 cordis.patch.yml `- insert: { id: dsh-memory-kg, name: 'dsh-memory-kg' }`
+ *      （装包即注册；改配置用 `- id: dsh-memory-kg` + `config:` 定向覆盖，别再用 insert 注册第二份）。
  * 铁律：只追加不删；模型调用**一律走宿主的 `ctx.llm`**（不自己拼 HTTP、不配 key，
  *      用户在 dsh 里配的模型就是它用的模型）；定时归 host、插件只注册不自持（不用 setInterval）。
  */

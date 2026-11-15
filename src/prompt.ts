@@ -12,7 +12,7 @@
  */
 import type { MemoryConfig } from './config.ts'
 import { serviceOf, type SystemPromptLike } from './host.ts'
-import { cachedBrief, resolvePaths } from './store.ts'
+import { cachedBrief, cachedDetailEntries, formatDetailChars, resolvePaths } from './store.ts'
 
 export const CAPABILITY_SECTION = 'dsh-memory:capabilities'
 export const BRIEF_CONTEXT = 'dsh-memory:brief'
@@ -32,7 +32,7 @@ export const CAPABILITY_TEXT = `# 记忆系统（dsh-memory）
 - **L2 待升格候选**：还没定论、值得跟踪的线索。
 - **L4 启动摘要（简报）**：上一次干到哪、关键状态、下一步。
 
-六只工具：\`memory_brief\`（读简报）、\`memory_recall\`（查事实）、\`memory_note\`（记事实）、\`memory_candidate\`（记线索）、\`memory_promote\`（把线索升格成事实）、\`memory_organize\`（整理一次，支持试跑）。
+七只工具：\`memory_brief\`（读简报）、\`memory_recall\`（查事实）、\`memory_note\`（记事实）、\`memory_candidate\`（记线索）、\`memory_promote\`（把线索升格成事实）、\`memory_organize\`（整理一次，支持试跑）、\`memory_detail\`（按 ref 回查某场会话的原文级细节——摘要里的「→ 细节：X」指针就是给它用的）。
 
 ## 什么时候写
 - 用户说出**长期有效**的偏好、配置、约定、项目决策 → \`memory_note\`
@@ -53,6 +53,18 @@ export interface PromptRegistration {
   registered: boolean
 }
 
+/**
+ * 细节索引块（context() 快照与 memory_brief 输出共用）。
+ * 细节层关闭或没有细节时返回**空串**——别留空标题。缓存未热时也算没有（下一轮装配就有了）。
+ */
+export function detailIndexBlock(config: MemoryConfig): string {
+  if (config.enable_detail === false) return ''
+  const entries = cachedDetailEntries()
+  if (entries === undefined || entries.length === 0) return ''
+  const lines = entries.slice(-10).map(entry => `- ${entry.ref} ·「${entry.title}」 · ${formatDetailChars(entry.chars)}`)
+  return `\n\n## 可回查的细节\n${lines.join('\n')}\n（用 memory_detail 按 ref 取原文；摘要里的「→ 细节：X」就指这里）`
+}
+
 /** 把能力块和简报快照挂到宿主的 system prompt 上。缺服务时静默跳过。 */
 export function registerMemoryPrompt(ctx: unknown, config: MemoryConfig): PromptRegistration {
   const systemPrompt = serviceOf<SystemPromptLike>(ctx, 'systemPrompt')
@@ -65,9 +77,11 @@ export function registerMemoryPrompt(ctx: unknown, config: MemoryConfig): Prompt
     order: BRIEF_ORDER,
     text: () => {
       const brief = cachedBrief()?.trim() ?? ''
+      const details = detailIndexBlock(config)
       const pathLine = `记忆目录：${paths.root}（明文 Markdown / YAML，可直接打开、手改、搬走）`
-      if (brief === '') return `# 记忆当前快照\n\n（还没有简报。${pathLine}）`
-      return `# 记忆当前快照\n\n${brief}\n\n---\n${pathLine}`
+      if (brief === '' && details === '') return `# 记忆当前快照\n\n（还没有简报。${pathLine}）`
+      if (brief === '') return `# 记忆当前快照\n\n（还没有简报。）${details}\n\n---\n${pathLine}`
+      return `# 记忆当前快照\n\n${brief}${details}\n\n---\n${pathLine}`
     },
   })
   return { registered: true }

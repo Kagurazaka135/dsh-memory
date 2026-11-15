@@ -23,6 +23,8 @@ export interface SessionHeaderLike {
     cwd?: string;
     origin?: string;
     agentPreset?: string;
+    /** 会话标题（dsh ≥0.2.x 有；老宿主没有则 undefined，细节索引标题回落到首条用户消息）。 */
+    title?: string;
 }
 export interface SessionLike {
     id: string;

@@ -9,14 +9,15 @@
  */
 import type { MemoryConfig } from './config.ts'
 import { chat, extractJsonObject, resolveSelection, type ChatMessage, type OrganizerModel } from './llm.ts'
-import { digestSession, listRecentSessions } from './session-scan.ts'
+import { captureDetail, DETAIL_TOOL_RESULT_CHARS, digestSession, listRecentSessions, type DetailCapture } from './session-scan.ts'
 import {
-  addCandidate, appendLog, archiveBrief, composeBrief, ensureDirs, listShardFiles, localDate, readBrief,
-  mergeDuplicateCandidates, readCandidates, readFacts, readSeenSessions, readShardIndex, readShardLayout,
-  resolvePaths, safeShardName, UNSORTED_SHARD, upsertFact, writeBrief, writeCandidates, writeFacts,
-  writeSeenSessions, writeShardGroups, type FactRecord,
+  addCandidate, appendDetail, appendLog, archiveBrief, composeBrief, ensureDirs, formatDetailChars, listShardFiles,
+  localDate, mergeDuplicateCandidates, nextDetailRef, pruneDetails, readBrief, readCandidates, readDetailIndex,
+  readFacts, readSeenLedger, readShardIndex, readShardLayout, resolvePaths, safeShardName, UNSORTED_SHARD, upsertFact,
+  writeBrief, writeCandidates, writeDetailIndex, writeFacts, writeSeenLedger, writeShardGroups,
+  type DetailIndexEntry, type FactRecord, type SeenEntry,
 } from './store.ts'
-import type { SessionQueryLike } from './host.ts'
+import type { SessionHeaderLike, SessionQueryLike } from './host.ts'
 
 export interface OrganizeOptions {
   config: MemoryConfig
@@ -36,6 +37,8 @@ export interface OrganizeResult {
   ok: boolean
   date: string
   sessionsScanned: number
+  /** 快照未变、本轮没喂模型的会话数（sessionsScanned 只数真喂了的）。 */
+  sessionsSkipped: number
   factsCreated: string[]
   factsVersioned: string[]
   candidatesAdded: number
@@ -125,21 +128,48 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
   const logPath = `${paths.logDir}/${date}.json`
   const notes: string[] = []
   const result: OrganizeResult = {
-    ok: false, date, sessionsScanned: 0, factsCreated: [], factsVersioned: [],
+    ok: false, date, sessionsScanned: 0, sessionsSkipped: 0, factsCreated: [], factsVersioned: [],
     candidatesAdded: 0, briefUpdated: false, logPath, notes,
   }
 
   await ensureDirs(paths)
-  const [facts, candidates, brief, seen] = await Promise.all([
+  // 细节层开关：false = 连 details/ 都不读不写（台账快照不受影响——那是 .sessions.json 的事）。
+  const detailEnabled = config.enable_detail !== false
+  const detailRetainDays = config.detail_retain_days ?? 30
+  const detailToolResultMaxChars = config.detail_tool_result_max_chars ?? DETAIL_TOOL_RESULT_CHARS
+  const [facts, candidates, brief, seenLedger, detailIndex] = await Promise.all([
     readFacts(paths).catch(() => []),
     readCandidates(paths).catch(() => []),
     readBrief(paths).catch(() => undefined),
-    readSeenSessions(paths).catch(() => []),
+    readSeenLedger(paths).catch(() => ({ entries: new Map<string, SeenEntry>(), legacy: false })),
+    detailEnabled ? readDetailIndex(paths).catch(() => [] as DetailIndexEntry[]) : Promise.resolve([] as DetailIndexEntry[]),
   ])
+  if (seenLedger.legacy) notes.push('旧格式台账（ids 列表）已升级为 v2 快照台账；旧条目本轮会重新处理一次以取得快照')
 
   // ---- 0. 存量归并：先把已经分裂的同义候选收拢（只标 merged，不删） ----
   const mergedDupes = mergeDuplicateCandidates(candidates, date)
   if (mergedDupes > 0) notes.push(`合并了 ${mergedDupes} 条同义重复候选（标 merged 保留，计数已并入）`)
+
+  // ---- 0.5 细节层清理（仅 !dryRun 且开启细节层）：超期且从未被查过的派生文档删掉，写 detail_cleanup 日志 ----
+  // 注意：pruneDetails 是全插件唯一的删除路径，只动 details/ 下的 .md，不碰记忆本体。
+  // detail_retain_days: 0 = 永不清理（直接跳过，不写 detail_cleanup）。
+  let detailsPruned: string[] = []
+  if (!dryRun && detailEnabled && detailRetainDays > 0) {
+    try {
+      const pruned = await pruneDetails(paths, { retainDays: detailRetainDays, keepQueried: true, today: date })
+      detailsPruned = pruned.removed
+      if (pruned.removed.length > 0) {
+        await appendLog(paths, date, {
+          action: 'detail_cleanup',
+          removed: pruned.removed,
+          retained_queried: pruned.retained,
+        })
+        notes.push(`细节清理：删除 ${pruned.removed.length} 个 ${detailRetainDays} 天未查的派生文档（被查过的保留）`)
+      }
+    } catch (error: unknown) {
+      notes.push(`细节层清理失败（忽略，不影响记忆本体）：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 
   // ---- 1. 扫会话 ----
   const scanLimit = Math.max(1, Math.min(config.scan_sessions ?? 12, 40))
@@ -150,17 +180,69 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
       .filter((value): value is string => typeof value === 'string' && value !== ''),
   )
   const digests: Array<{ id: string; text: string }> = []
-  const seenNow: string[] = []
+  const seenNext = new Map<string, SeenEntry>(seenLedger.entries)
+  let sessionsSkipped = 0
+  const detailEntries: DetailIndexEntry[] = [...detailIndex]
+  const pendingDetails: Array<{ sessionId: string; ref: string; body: string; capture: DetailCapture; isNew: boolean }> = []
+  let detailDirty = false
   if (sessionQuery !== undefined) {
     try {
       const records = await listRecentSessions(sessionQuery, { days: 2, limit: scanLimit, ...(signal ? { signal } : {}) })
       for (const record of records) {
         if (skipIds.has(record.header.id)) continue
         if (record.header.origin === 'subagent') continue
+        const ledgerEntry = seenLedger.entries.get(record.header.id)
+        const capture = await captureDetail(sessionQuery, record.header.id, {
+          fromSeq: ledgerEntry !== undefined && ledgerEntry.events >= 0 ? ledgerEntry.events : 0,
+          lastTime: ledgerEntry?.last_time,
+          toolResultMaxChars: detailToolResultMaxChars,
+          ...(signal ? { signal } : {}),
+        })
+        if (capture === undefined) continue // 观测失败：与 digest 失败同处置，不喂不记
+        // 细节沉淀：有新内容且细节层开启 → 找到/分配 ref（ref 先定号，prompt 里的指针与落盘一致）。
+        // appendDetail 推迟到模型成功之后——整理失败时什么都不写，细节层也不能例外。
+        // enable_detail: false 时 capture 只当台账快照用，文本直接丢弃（details/ 不读不写）。
+        if (capture.text !== '' && detailEnabled) {
+          const existingEntry = detailEntries.find(item => item.session_id === record.header.id)
+          const ref = existingEntry?.ref ?? nextDetailRef(detailEntries, date)
+          const body = capture.gap
+            ? `<!-- 缺口：上次记录到事件 ${ledgerEntry?.events ?? 0}，本次只观测到 ${capture.eventsSeen}（会话被轮转或压缩） -->\n\n${capture.text}`
+            : capture.text
+          if (existingEntry === undefined) {
+            detailEntries.push({
+              ref,
+              session_id: record.header.id,
+              date,
+              title: detailTitle(record.header, body),
+              chars: body.length,
+              events_seen: capture.eventsSeen,
+              last_event_time: capture.lastTime,
+              gaps: capture.gap ? 1 : 0,
+              queried_count: 0,
+              queried_at: '',
+            })
+          } else {
+            existingEntry.chars += body.length
+            existingEntry.events_seen = capture.eventsSeen
+            existingEntry.last_event_time = capture.lastTime
+            if (capture.gap) existingEntry.gaps += 1
+          }
+          pendingDetails.push({ sessionId: record.header.id, ref, body, capture, isNew: existingEntry === undefined })
+          detailDirty = true
+        }
+        // 快照判定：台账里有它、events 相同、last_time 相同 → 不喂模型（F5）。
+        // 三者缺一不可——旧条目 events=-1 永不相等，必然重喂一次拿真快照。
+        const snapshotUnchanged =
+          ledgerEntry !== undefined && ledgerEntry.events === capture.eventsSeen && ledgerEntry.last_time === capture.lastTime
+        if (snapshotUnchanged) {
+          sessionsSkipped += 1
+          continue
+        }
+        // 有新事件：喂模型（F6），喂过才记账。
         const digest = await digestSession(sessionQuery, record.header.id, signal ? { signal } : {})
         if (digest === undefined) continue
         digests.push({ id: digest.id, text: digest.lines.join('\n') })
-        seenNow.push(digest.id)
+        seenNext.set(record.header.id, { id: record.header.id, events: capture.eventsSeen, last_time: capture.lastTime })
       }
     } catch (error: unknown) {
       notes.push(`会话扫描失败（继续整理已有记忆）：${error instanceof Error ? error.message : String(error)}`)
@@ -169,6 +251,7 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
     notes.push('宿主未提供 sessionQuery 服务：本次整理只看 L2 候选，不扫会话')
   }
   result.sessionsScanned = digests.length
+  result.sessionsSkipped = sessionsSkipped
 
   // ---- 2. 走 broker 归纳 ----
   const pendingCandidates = candidates.filter(item => item.status === 'pending')
@@ -182,6 +265,7 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
     candidates: pendingCandidates.map(item => ({ fact: item.fact, count: item.count })),
     digests: fitted.digests,
     brief: brief ?? '',
+    details: detailEntries.slice(-10).map(item => ({ ref: item.ref, title: item.title, chars: item.chars })),
   })
   let output: OrganizerOutput
   try {
@@ -242,19 +326,31 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
         briefUpdated = true
       }
     }
-    await writeSeenSessions(paths, [...seen, ...seenNow])
+    // ---- 细节落盘：模型成功之后才写（整理失败时什么都不写，细节层不例外） ----
+    const detailsAppended: Array<{ ref: string; chars: number; gap: boolean }> = []
+    for (const pending of pendingDetails) {
+      const chars = await appendDetail(paths, pending.ref, pending.sessionId, pending.body)
+      detailsAppended.push({ ref: pending.ref, chars, gap: pending.capture.gap })
+    }
+    if (detailDirty) await writeDetailIndex(paths, detailEntries)
+    const evicted = await writeSeenLedger(paths, seenNext.values())
+    if (evicted > 0) notes.push(`台账超上限（2000 条），按 last_time 从旧到新丢了 ${evicted} 条快照记录`)
     const used = describeModel(llm)
     await appendLog(paths, date, {
       action: 'organize', ok: true,
       model: used,
       sessions_scanned: result.sessionsScanned,
-      sessions: seenNow,
+      sessions_skipped: sessionsSkipped,
+      sessions: digests.map(item => item.id),
       facts: [
         ...createdIds.map(id => ({ id, op: 'created' })),
         ...versionedIds.map(id => ({ id, op: 'versioned' })),
       ],
       candidates_added: candidatesAdded,
       brief_updated: briefUpdated,
+      details_appended: detailsAppended,
+      details_pruned: detailsPruned,
+      seen_evicted: evicted,
       summary: output.summary ?? '',
     })
 
@@ -301,6 +397,9 @@ export async function runOrganize(options: OrganizeOptions): Promise<OrganizeRes
     }
   } else {
     notes.push('dry_run：不落盘')
+    if (pendingDetails.length > 0) {
+      notes.push(`dry_run 试算：本次会沉淀 ${pendingDetails.length} 段细节（${pendingDetails.map(item => item.ref).join(', ')}），dry_run 未落盘`)
+    }
     briefUpdated = output.brief !== undefined && output.brief.trim() !== ''
   }
 
@@ -380,6 +479,17 @@ export function describeModel(llm: OrganizerModel): string {
   } catch {
     return 'unknown'
   }
+}
+
+/** 细节文档标题：宿主给的会话标题优先，否则用首条用户消息开头，最后回落会话 id。 */
+function detailTitle(header: SessionHeaderLike, body: string): string {
+  const title = header.title?.trim()
+  if (title !== undefined && title !== '') return title
+  const userLine = /^## 用户\n(.+)$/m.exec(body)?.[1]?.trim()
+  if (userLine !== undefined && userLine !== '') {
+    return userLine.length > 40 ? `${userLine.slice(0, 40)}…` : userLine
+  }
+  return header.id
 }
 
 /** 调一次整理模型并解析输出。 */
@@ -470,6 +580,7 @@ function buildPrompt(input: {
   candidates: Array<{ fact: string; count: number }>
   digests: Array<{ id: string; text: string }>
   brief: string
+  details: Array<{ ref: string; title: string; chars: number }>
 }): string {
   const factsBlock = input.facts.length === 0
     ? '（空）'
@@ -481,6 +592,9 @@ function buildPrompt(input: {
     ? '（今天没有可扫描的会话）'
     : input.digests.map(item => `### 会话 ${item.id}\n${item.text}`).join('\n\n')
   const briefBlock = input.brief.trim() === '' ? '（还没有摘要）' : input.brief.trim()
+  const detailsBlock = input.details.length === 0
+    ? ''
+    : `\n\n## 可回查的细节\n${input.details.map(item => `- ${item.ref} ·「${item.title}」 · ${formatDetailChars(item.chars)}`).join('\n')}\n（以上是已沉淀的会话原文级细节索引；brief 里标注的「→ 细节：<ref>」只能取自这批 ref）`
 
   return `你是"记忆整理器"。今天是 ${input.date}。你要从今天的会话里提炼**稳定、以后还用得上**的事实与进展，输出严格 JSON。
 
@@ -491,7 +605,7 @@ ${factsBlock}
 ${candidatesBlock}
 
 ## 当前 L4 启动摘要
-${briefBlock}
+${briefBlock}${detailsBlock}
 
 ## 今天的会话摘录
 ${sessionsBlock}
@@ -526,6 +640,10 @@ ${sessionsBlock}
 3. brief：更新后的 L4 启动摘要（中文 Markdown，≤120 行）：当前在做什么/关键事实/进度/下一步。
    - **不许把"我在整理记忆"写进"当前在做什么"**——那是你此刻的动作，不是用户的进度。
    - 没有实质变化就原样返回旧摘要。
+   - 摘要里承载**关键判断**（做了什么决定、为什么、排除了什么）的句子后面，
+     追加指针 \`→ 细节：<ref>\`（ref 只能取自上面"可回查的细节"表）。
+     **不许把细节原文整段搬进摘要**——摘要留结论和指针，细节留给 memory_detail 回查。
+     没写指针也没关系，系统会补索引。
 4. summary：一句话说明本次整理做了什么。
 
 ## 输出格式（只输出 JSON，不要解释）

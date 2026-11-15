@@ -7,11 +7,12 @@
  *   log/YYYY-MM-DD.json 夜间整理记录（append-only NDJSON 日记）
  *   .sessions.json      已内部化处理的会话 id（避免重复归纳）
  *
- * 铁律：**只追加不删** —— 本文件没有任何删除/覆盖历史条目的路径。
- * 唯一允许“覆盖”的是 brief.md 与 candidates.yaml 的当前态（二者可由 facts + 会话重建，
+ * 铁律：**只追加不删** —— 记忆本体（facts/brief/candidates/log）没有任何删除/覆盖历史条目的路径。
+ * 唯一允许"覆盖"的是 brief.md 与 candidates.yaml 的当前态（二者可由 facts + 会话重建，
  * 且候选被升格/驳回时带 `status` 标记保留在文件里，不物理删除）。
+ * 唯一允许"删除"的是**派生**细节层：pruneDetails() 只删 `details/` 下的文件并写日志（见文末）。
  */
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseYaml, toYaml, type YamlValue } from './yaml.ts'
@@ -57,6 +58,10 @@ export interface MemoryPaths {
   factsDir: string
   /** 分片索引（`facts/_index.yaml`）——**是缓存不是真相**，读不到就从分片文件重建。 */
   shardIndex: string
+  /** 细节层目录（`details/<日期>/<ref>.md`）；派生材料，按保留期清理。 */
+  detailsDir: string
+  /** 细节回查索引（`details/_index.yaml`）。 */
+  detailIndex: string
 }
 
 /** DSH_HOME 解析：配置 > `$DSH_HOME` > `~/.dsh`（与 dsh-home-paths 同一优先级）。 */
@@ -80,6 +85,8 @@ export function resolvePaths(config: MemoryConfig): MemoryPaths {
     seen: join(root, '.sessions.json'),
     factsDir,
     shardIndex: join(factsDir, '_index.yaml'),
+    detailsDir: join(root, 'details'),
+    detailIndex: join(root, 'details', '_index.yaml'),
   }
 }
 
@@ -732,23 +739,369 @@ export async function readLog(paths: MemoryPaths, date: string): Promise<Array<R
   return out
 }
 
-// ---------- 已处理会话台账 ----------
+// ---------- 已处理会话台账（v2 快照版） ----------
 
-export async function readSeenSessions(paths: MemoryPaths): Promise<string[]> {
+export interface SeenEntry {
+  id: string
+  /** 记账时该会话共有多少事件；-1 = 未知（v1 台账升级来的，快照要重喂一次才拿得到）。 */
+  events: number
+  /** 记账时该会话最后一个事件的时间戳；-1 = 未知。 */
+  last_time: number
+}
+
+export interface SeenLedgerRead {
+  entries: Map<string, SeenEntry>
+  /** true = 源文件是 v1 的 `{ids:[]}` 旧格式：id 还在，但快照未知，本轮这些会话都要重新喂。 */
+  legacy: boolean
+}
+
+/** 台账上限：超出按 last_time 从旧到新丢（-1 的最先丢）。 */
+export const SEEN_LEDGER_MAX = 2000
+
+/**
+ * 读已处理会话台账。
+ *
+ * - v2（`{version:2, sessions:[{id,events,last_time}]}`）→ 原样返回快照；
+ * - v1（`{ids:[...]}`）→ 全部条目 events/last_time = -1（快照未知），legacy = true；
+ * - 损坏 → 空台账（下次整理重新记账；不会删任何记忆内容）。
+ */
+export async function readSeenLedger(paths: MemoryPaths): Promise<SeenLedgerRead> {
   const text = await readTextIfExists(paths.seen)
-  if (text === undefined) return []
+  if (text === undefined || text.trim() === '') return { entries: new Map(), legacy: false }
   try {
     const parsed = JSON.parse(text) as unknown
+    if (isRecord(parsed) && parsed.version === 2 && Array.isArray(parsed.sessions)) {
+      const entries = new Map<string, SeenEntry>()
+      for (const raw of parsed.sessions) {
+        if (!isRecord(raw)) continue
+        const id = asString(raw.id)
+        if (id === '') continue
+        entries.set(id, {
+          id,
+          events: typeof raw.events === 'number' ? raw.events : -1,
+          last_time: typeof raw.last_time === 'number' ? raw.last_time : -1,
+        })
+      }
+      return { entries, legacy: false }
+    }
     if (isRecord(parsed) && Array.isArray(parsed.ids)) {
-      return parsed.ids.filter((item): item is string => typeof item === 'string')
+      const entries = new Map<string, SeenEntry>()
+      for (const item of parsed.ids) {
+        if (typeof item === 'string' && item !== '') entries.set(item, { id: item, events: -1, last_time: -1 })
+      }
+      return { entries, legacy: true }
     }
   } catch {
     /* 损坏就当作空台账（下次整理重新记账；不会删任何记忆内容） */
   }
-  return []
+  return { entries: new Map(), legacy: false }
 }
 
-export async function writeSeenSessions(paths: MemoryPaths, ids: readonly string[]): Promise<void> {
-  const unique = [...new Set(ids)]
-  await writeFileAtomic(paths.seen, `${JSON.stringify({ ids: unique.slice(-500) }, null, 2)}\n`)
+/**
+ * 写 v2 台账（整文件重写；幂等——同样的输入写出一模一样的字节）。
+ *
+ * 上限 {@link SEEN_LEDGER_MAX} 条，超出按 last_time 从旧到新丢（-1 的最先丢）。
+ *
+ * @returns 被丢的条数（organize 写进日志用；0 = 没丢）。
+ */
+export async function writeSeenLedger(paths: MemoryPaths, entries: Iterable<SeenEntry>): Promise<number> {
+  const unique = new Map<string, SeenEntry>()
+  for (const entry of entries) unique.set(entry.id, entry)
+  const sorted = [...unique.values()].sort((a, b) => a.last_time - b.last_time)
+  let evicted = 0
+  if (sorted.length > SEEN_LEDGER_MAX) {
+    evicted = sorted.length - SEEN_LEDGER_MAX
+    sorted.splice(0, evicted)
+  }
+  await writeFileAtomic(paths.seen, `${JSON.stringify({ version: 2, sessions: sorted }, null, 2)}\n`)
+  return evicted
+}
+
+// ---------- 细节层（会话原文级回查底稿） ----------
+//
+// ⚠️ 这是**全插件唯一的删除路径**：pruneDetails() 只删 `details/` 目录下的文件，
+// 且每次删除都由调用方写一条 `detail_cleanup` 日志。记忆本体（facts/brief/candidates/log）
+// 没有任何删除/覆盖历史条目的路径——见本文件顶部"只追加不删"铁律。
+
+export interface DetailIndexEntry {
+  /** 形如 `YYYY-MM-DD-N`，分配后永不变（重跑先查索引复用）。 */
+  ref: string
+  session_id: string
+  /** 细节文档沉淀日期（= ref 的日期部分 = 目录名）。 */
+  date: string
+  title: string
+  chars: number
+  events_seen: number
+  last_event_time: number
+  gaps: number
+  queried_count: number
+  queried_at: string
+}
+
+export interface DetailSearchHit {
+  ref: string
+  /** 命中行 + 前后各 1 行上下文。 */
+  excerpt: string
+}
+
+const DETAIL_INDEX_HEADER = [
+  'dsh-memory · 细节回查索引（ref → 会话原文级细节文档，details/<日期>/<ref>.md）',
+  'ref 规则 YYYY-MM-DD-N，分配后永不变；queried_count > 0 的文档清理时豁免（被查过 = 有人真的回去看过）。',
+]
+
+/** ref 校验：不匹配一律当"没有这个 ref"——绝不把用户输入拼进文件路径。 */
+export function isValidDetailRef(ref: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}-\d+$/.test(ref)
+}
+
+function coerceDetailEntry(raw: Record<string, unknown>): DetailIndexEntry | undefined {
+  const ref = asString(raw.ref)
+  if (!isValidDetailRef(ref)) return undefined
+  return {
+    ref,
+    session_id: asString(raw.session_id),
+    date: ref.slice(0, 10),
+    title: asString(raw.title),
+    chars: typeof raw.chars === 'number' ? raw.chars : 0,
+    events_seen: typeof raw.events_seen === 'number' ? raw.events_seen : 0,
+    last_event_time: typeof raw.last_event_time === 'number' ? raw.last_event_time : 0,
+    gaps: typeof raw.gaps === 'number' ? raw.gaps : 0,
+    queried_count: typeof raw.queried_count === 'number' ? raw.queried_count : 0,
+    queried_at: asString(raw.queried_at),
+  }
+}
+
+function detailEntryToYaml(entry: DetailIndexEntry): YamlValue {
+  return {
+    ref: entry.ref,
+    session_id: entry.session_id,
+    date: entry.date,
+    title: entry.title,
+    chars: entry.chars,
+    events_seen: entry.events_seen,
+    last_event_time: entry.last_event_time,
+    gaps: entry.gaps,
+    queried_count: entry.queried_count,
+    queried_at: entry.queried_at,
+  }
+}
+
+/** 最近一次已知的细节索引（同步读）。system prompt 的 context() 只能同步，所以缓存一份。 */
+let detailCache: DetailIndexEntry[] | undefined
+
+export function cachedDetailEntries(): DetailIndexEntry[] | undefined {
+  return detailCache
+}
+
+/** 读细节索引；读不到/格式不对都返回空数组（细节层当空处理，不抛）。 */
+export async function readDetailIndex(paths: MemoryPaths): Promise<DetailIndexEntry[]> {
+  const text = await readTextIfExists(paths.detailIndex)
+  const entries: DetailIndexEntry[] = []
+  if (text !== undefined && text.trim() !== '') {
+    try {
+      const parsed = parseYaml(text)
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!isRecord(item)) continue
+          const entry = coerceDetailEntry(item)
+          if (entry !== undefined) entries.push(entry)
+        }
+      }
+    } catch {
+      /* 索引坏了不拖垮整理：当空处理，下次写回会重建 */
+    }
+  }
+  detailCache = entries
+  return entries
+}
+
+export async function writeDetailIndex(paths: MemoryPaths, entries: readonly DetailIndexEntry[]): Promise<void> {
+  await writeFileAtomic(paths.detailIndex, toYaml(entries.map(detailEntryToYaml), DETAIL_INDEX_HEADER))
+  detailCache = [...entries]
+}
+
+/** 当天已有 N 条 → N+1（按 ref 后缀最大值算，允许手工删过中间的号）。 */
+export function nextDetailRef(entries: readonly DetailIndexEntry[], date: string): string {
+  let max = 0
+  for (const entry of entries) {
+    if (entry.date !== date) continue
+    const suffix = Number(entry.ref.slice(date.length + 1))
+    if (Number.isInteger(suffix) && suffix > max) max = suffix
+  }
+  return `${date}-${max + 1}`
+}
+
+/** 细节索引里给人看的字数：千位以下原样，以上用 k（索引行/快照行共用）。 */
+export function formatDetailChars(chars: number): string {
+  if (chars < 1000) return `${chars} 字`
+  return `${(chars / 1000).toFixed(1)}k 字`
+}
+
+function detailHeader(sessionId: string, ref: string): string {
+  return [
+    `# 会话 ${sessionId} · ${ref.slice(0, 10)} · ref ${ref}`,
+    '',
+    '<!-- 由 dsh-memory 自动沉淀 · 只追加 · 不修改已有段落 -->',
+    `<!-- L4 摘要里的「→ 细节：${ref}」指的就是本文件 -->`,
+    '<!-- 这是派生材料，不是 L3 事实；复核判断依据用它，别当现值 -->',
+    '',
+  ].join('\n')
+}
+
+function detailPath(paths: MemoryPaths, ref: string): string {
+  return join(paths.detailsDir, ref.slice(0, 10), `${ref}.md`)
+}
+
+/**
+ * 追加细节文档：不存在就建（含文件头），存在就**纯追加**——已有段落逐字不动。
+ *
+ * @returns 追加后全文的字数（写索引的 chars 字段用）。
+ */
+export async function appendDetail(paths: MemoryPaths, ref: string, sessionId: string, text: string): Promise<number> {
+  if (!isValidDetailRef(ref)) throw new Error(`dsh-memory: 非法细节 ref「${ref}」，拒绝写盘`)
+  const path = detailPath(paths, ref)
+  const existing = await readTextIfExists(path)
+  const next = existing === undefined
+    ? `${detailHeader(sessionId, ref)}\n${text}`
+    : `${existing}${text}`
+  await writeFileAtomic(path, next)
+  return next.length
+}
+
+/** 按 ref 读细节全文；ref 先过正则（不匹配=没有），不存在返回 undefined。 */
+export async function readDetail(paths: MemoryPaths, ref: string): Promise<string | undefined> {
+  if (!isValidDetailRef(ref)) return undefined
+  return readTextIfExists(detailPath(paths, ref))
+}
+
+/**
+ * 在细节层里按关键词搜索（大小写不敏感），返回带 ref 的摘录（命中行 + 前后各 1 行上下文）。
+ *
+ * 目录只有 `details/<日期>/` 两层，readdir 就够——**不许引 glob**（不变量 1）。
+ */
+export async function searchDetails(paths: MemoryPaths, query: string, limit = 8): Promise<DetailSearchHit[]> {
+  const needle = query.trim().toLowerCase()
+  if (needle === '') return []
+  let dateDirs: string[]
+  try {
+    dateDirs = (await readdir(paths.detailsDir, { withFileTypes: true }))
+      .filter(item => item.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(item.name))
+      .map(item => item.name)
+      .sort()
+      .reverse()
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const hits: DetailSearchHit[] = []
+  for (const dateDir of dateDirs) {
+    if (hits.length >= limit) break
+    let files: string[]
+    try {
+      files = (await readdir(join(paths.detailsDir, dateDir))).filter(name => name.endsWith('.md')).sort()
+    } catch {
+      continue
+    }
+    for (const file of files) {
+      if (hits.length >= limit) break
+      const text = await readTextIfExists(join(paths.detailsDir, dateDir, file))
+      if (text === undefined) continue
+      const lines = text.split(/\r?\n/)
+      for (let index = 0; index < lines.length; index += 1) {
+        if (hits.length >= limit) break
+        if (!lines[index]?.toLowerCase().includes(needle)) continue
+        const before = lines[index - 1]
+        const after = lines[index + 1]
+        const excerpt = [
+          ...(before !== undefined && before.trim() !== '' ? [before] : []),
+          lines[index],
+          ...(after !== undefined && after.trim() !== '' ? [after] : []),
+        ].join('\n  ')
+        hits.push({ ref: file.slice(0, -'.md'.length), excerpt })
+      }
+    }
+  }
+  return hits
+}
+
+/**
+ * 查询保护：ref 被读过 → queried_count += 1、queried_at = ISO。
+ * 写盘失败**静默忽略**（不影响工具返回）；索引里没有这个 ref 也不报错。
+ */
+export async function touchDetail(paths: MemoryPaths, ref: string, now: number): Promise<void> {
+  try {
+    const entries = await readDetailIndex(paths)
+    const entry = entries.find(item => item.ref === ref)
+    if (entry === undefined) return
+    entry.queried_count += 1
+    entry.queried_at = new Date(now).toISOString()
+    await writeDetailIndex(paths, entries)
+  } catch {
+    /* 查询保护是锦上添花，失败不影响 memory_detail 的返回 */
+  }
+}
+
+export interface PruneDetailsResult {
+  /** 被删文档的 ref 列表。 */
+  removed: string[]
+  /** 因被查过而豁免保留的 ref 列表。 */
+  retained: string[]
+}
+
+/**
+ * 清理细节层：超过 retainDays 天、且（keepQueried 时）从未被查过的文档删掉。
+ *
+ * **只删 `details/` 目录下的 .md 文件**，不碰日期目录、不碰记忆本体；
+ * 删掉的同时把对应索引条目移除并写回（有删除才写）。
+ * 调用方负责把 removed/retained 写进 detail_cleanup 日志。
+ */
+export async function pruneDetails(
+  paths: MemoryPaths,
+  options: { retainDays: number; keepQueried: boolean; today: string },
+): Promise<PruneDetailsResult> {
+  const todayMs = new Date(`${options.today}T00:00:00`).getTime()
+  if (!Number.isFinite(todayMs)) return { removed: [], retained: [] }
+  const cutoff = todayMs - options.retainDays * 24 * 60 * 60 * 1000
+  let dateDirs: string[]
+  try {
+    dateDirs = (await readdir(paths.detailsDir, { withFileTypes: true }))
+      .filter(item => item.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(item.name))
+      .map(item => item.name)
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { removed: [], retained: [] }
+    throw error
+  }
+  const removed: string[] = []
+  const retained: string[] = []
+  let index: DetailIndexEntry[] | undefined
+  for (const dateDir of dateDirs) {
+    const dirMs = new Date(`${dateDir}T00:00:00`).getTime()
+    if (!Number.isFinite(dirMs) || dirMs > cutoff) continue
+    let files: string[]
+    try {
+      files = (await readdir(join(paths.detailsDir, dateDir))).filter(name => name.endsWith('.md'))
+    } catch {
+      continue
+    }
+    for (const file of files) {
+      const ref = file.slice(0, -'.md'.length)
+      if (!isValidDetailRef(ref)) continue
+      const entry = (index ??= await readDetailIndex(paths)).find(item => item.ref === ref)
+      if (options.keepQueried && entry !== undefined && entry.queried_count > 0) {
+        retained.push(ref)
+        continue
+      }
+      try {
+        await unlink(join(paths.detailsDir, dateDir, file))
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+      removed.push(ref)
+    }
+  }
+  if (removed.length > 0 && index !== undefined) {
+    await writeDetailIndex(paths, index.filter(entry => !removed.includes(entry.ref)))
+  }
+  return { removed, retained }
 }

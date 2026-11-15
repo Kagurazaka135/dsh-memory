@@ -27,6 +27,8 @@ export interface OrganizeResult {
     ok: boolean;
     date: string;
     sessionsScanned: number;
+    /** 快照未变、本轮没喂模型的会话数（sessionsScanned 只数真喂了的）。 */
+    sessionsSkipped: number;
     factsCreated: string[];
     factsVersioned: string[];
     candidatesAdded: number;

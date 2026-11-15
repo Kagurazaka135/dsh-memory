@@ -1,7 +1,8 @@
 /**
  * dsh-memory —— DeepSeek Harness 分层记忆插件（L3 版本化事实 + L4 摘要 + 夜间整理）。
  *
- * 挂载：profile 的 cordis.patch.yml `- insert: { id: dsh-memory, name: 'dsh-memory' }`。
+ * 挂载：本包自带的 cordis.patch.yml `- insert: { id: dsh-memory-kg, name: 'dsh-memory-kg' }`
+ *      （装包即注册；改配置用 `- id: dsh-memory-kg` + `config:` 定向覆盖，别再用 insert 注册第二份）。
  * 铁律：只追加不删；模型调用**一律走宿主的 `ctx.llm`**（不自己拼 HTTP、不配 key，
  *      用户在 dsh 里配的模型就是它用的模型）；定时归 host、插件只注册不自持（不用 setInterval）。
  */
@@ -9,7 +10,7 @@ import { DEFAULT_CONFIG, type MemoryConfig } from './config.ts'
 import { serviceOf, type ContextLike, type LoggerLike } from './host.ts'
 import { registerMemoryPrompt } from './prompt.ts'
 import { cleanupNightlyOrganize, setupNightlyOrganize } from './schedule.ts'
-import { readBrief, resolvePaths } from './store.ts'
+import { readBrief, readDetailIndex, resolvePaths } from './store.ts'
 import { registerMemoryTools } from './tools.ts'
 
 export const name = 'dsh-memory'
@@ -25,6 +26,8 @@ export function apply(ctx: ContextLike, config?: Partial<MemoryConfig>): void {
 
   // 预热简报缓存：context() 的提供者只能同步读，第一次装配前先把简报读进内存。
   void readBrief(resolvePaths(merged)).catch(() => undefined)
+  // 同理预热细节索引缓存（「可回查的细节」块也是同步读）；细节层关闭时连 details/ 都不读。
+  if (merged.enable_detail !== false) void readDetailIndex(resolvePaths(merged)).catch(() => undefined)
 
   // 可选能力：有 systemPrompt 就挂常驻能力块 + 简报快照；老宿主没有该服务则静默跳过。
   ctx.inject(['systemPrompt'], (sctx: ContextLike) => {

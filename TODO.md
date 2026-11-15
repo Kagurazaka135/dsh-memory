@@ -1,6 +1,6 @@
 # dsh-memory TODO
 
-> 2026-10-27 · 当前版本 **0.2.4**（已 commit + push：`80cb809` / `37efc27`）
+> 2026-11-16 · 当前版本 **0.3.0**（已 commit + push；v0.2.4 起点为 `80cb809` / `37efc27`）
 > 来历：`问题清单.md` 七条实测问题 → v0.2.0 修了五条半；第 8 条来自 **dsh 自己在真机上的复盘**（见下）。
 > 每条写清 **现象 / 根因 / 修法 / 判据 / 风险**，判据是"怎么算修好了"，不是"改了什么"。
 
@@ -8,7 +8,7 @@
 
 ## 一、还没修的
 
-### 1. seen 台账读了不用（🔴 高，`src/organize.ts:132,144-154,235`）
+### 1. ~~seen 台账读了不用~~ —— ✅ 已修（v0.3.0）
 
 **现象**：每次整理都把近期会话**全量重扫**，包括之前已经处理过的。台账文件 `.sessions.json` 有写，但扫描循环从不读它做过滤。
 
@@ -26,6 +26,14 @@
 - 旧格式台账（纯 `ids: []`）能被读、不报错
 
 **顺带**：`writeSeenSessions` 的 `slice(-500)` 会静默丢弃超过 500 条的旧记录（`src/store.ts:695`）。升级快照格式时一并处理，否则历史长了会"忘记自己处理过"。
+
+**v0.3.0 实现**：台账升到 v2 `{version:2, sessions:[{id, events, last_time}]}`（`readSeenLedger`/`writeSeenLedger`）。
+- 跳过条件是**三重相等**：台账有它 && events 相同 && last_time 相同——缺一不可，旧条目 events=-1 永不相等，必然重喂一次拿真快照
+- 上限 2000 条，超出按 `last_time` 从旧到新丢（-1 最先丢），**被丢条数写进整理日志**（不再静默截断）
+- v1 `{ids:[]}` 能读、不报错，下次写盘自动升 v2
+- 日志新增 `sessions_skipped`，与 `sessions_scanned`（真喂了几场）区分
+
+**判据（已过，e2e 16 节）**：同一会话第二次整理不进 prompt（scanned=0 / skipped=1，细节文件字节不变）；追加一条消息后重新进 prompt 且只有新增段落落盘；手写 v1 台账整理不报错、文件变 v2。
 
 ---
 
@@ -135,7 +143,7 @@ organize 还是把它写成了 **L3 事实**。结果同一件事在库里三种
 
 ---
 
-### 8. L4 摘要丢掉了推理过程，细节无法回查（🟡 中高，**需求来自 dsh 自己**）
+### 8. ~~L4 摘要丢掉了推理过程，细节无法回查~~ —— ✅ 已实现（v0.3.0，**需求来自 dsh 自己**）
 
 > **这条不是我们想出来的，是 dsh 在真机上自己提的。**
 >
@@ -196,6 +204,26 @@ organize 还是把它写成了 **L3 事实**。结果同一件事在库里三种
 - 摘要里能看出"这儿有个判断"，而不是只有结论
 - 模型能按摘要给出的线索定位到原文
 - 查过的原文不会被常规清理删掉
+
+**v0.3.0 实现**（三件套，全部落地）：
+1. **沉淀**：整理时把会话原文（用户原话/助手正文/工具调用与结果）写进 `details/<日期>/<ref>.md`，ref `YYYY-MM-DD-N` 分配后永不变；只追加，会话续聊只补末尾；断档写显式标记不假装连续
+2. **指针**：整理 prompt 要求关键判断后写 `→ 细节：<ref>`；系统快照与 `memory_brief` 输出末尾由**代码**追加「可回查的细节」索引（不依赖模型自觉）
+3. **工具**：`memory_detail { ref | session | query, limit }` 按 ref 取整篇 / 按词搜摘录，标明截断；读过的文档 `queried_count` 打标，清理时豁免
+
+**清理即分层保留建议的落地**：30 天前、从未被查过的派生文档清掉；每次删除写 `detail_cleanup` 日志；记忆本体（facts/brief/candidates/log）无删除路径。
+
+**判据（已过，e2e 16/17 节）**：细节文档含原文级段落与工具段；status/delta 类事件不进细节；二次整理字节级幂等；增量只追加（前缀 hash 一致）；dry_run 零落盘；按 ref/query/错 ref 三路行为正确；查过一次 `queried_count=1`；60 天未查删、被查豁免、`detail_cleanup` 记 removed/retained。
+
+**v0.3.0 同版修复（首版真机实测抓出）**：首版工具结果取值字段是猜的（`data.result ?? output ?? content ?? text`，真事件里一个都没有）→ 结果 100% 丢失；排除法正则写 `step_`、真类型是 `step/start`（斜杠风格）→ 78 个空噪音段落。修复：按宿主源码（dsh-agent-loop appendToolCall/appendToolResult + dsh-llm createToolResultMessage）重写渲染——`tool/call` 带 `data.callId/name/arguments`、`tool/result` 正文取 `data.message.content`、按 `message.toolCallId` 并回调用段、`isError` 标 `结果（失败）`、孤儿结果单独成段；过滤改白名单 `user/message|assistant/message|tool/call|tool/result`，其余类型进文末 `<!-- 未收录事件类型 -->` 注释；补 `enable_detail` / `detail_retain_days` / `detail_tool_result_max_chars` 三配置。夹具同步换成真实事件形状。
+
+> ⚠️ **事件形状随宿主版本变，源码不是唯一真相。** 实测 PC 宿主（0.1.6 系 bundles）的 `tool/result` 与 `dsh026` 源码的形状**不同**：
+> 源码版是 `message = { role:'tool', toolCallId, content:[text 块], isError }`（isError 在顶层）；
+> 实测版是 `message = { role:'user', source:{callId}, content:[{ type:'tool-result', toolCallId, isError, content:[text 块] }] }`（isError 在块上，正文套一层）。
+> 代码里两条分支都按**已核实**的形状写、注释标了出处，不是"猜字段兜底"。再遇到第三种形状时，它会进 `<!-- 未收录事件类型 -->` 显式暴露而不是静默丢——遇到就照这个方法先采样再加分支。
+>
+> ⚠️ **调试提示**：`zlib.zstdDecompressSync` 只解**第一帧**；会话文件是**多帧** zstd，直接解只会拿到一行 `{"type":"session",…}`。要按帧魔数 `28 B5 2F FD` 切开逐帧解，才能看到完整事件流。
+>
+> ⚠️ **配置写法**：插件装好后自己已注册（bundle 的 patch），再用 `- insert:` 注册一次会变成两个实例，**insert 上的 `config` 被静默忽略**（启动日志只有一句 `1 entry did not activate`）。改配置要用 id 定向覆盖 `- id: dsh-memory-kg` + `config:`，README 已写。
 
 ---
 
@@ -267,7 +295,7 @@ organize 还是把它写成了 **L3 事实**。结果同一件事在库里三种
 ### 6. ~~commit / push~~ —— ✅ 已完成（2026-10-25）
 
 `80cb809`（v0.2.4 全部代码）+ `37efc27`（README 补数据布局/配置表/示例中性化），已推 origin/master。
-提交前清掉三处会泄露到公开仓库的东西：e2e 硬编码的 `127.0.0.1:9999`、README 示例里的真实配置、`index.ts` 过期的 broker 注释。
+提交前清掉三处会泄露到公开仓库的东西：e2e 里硬编码的本地服务地址、README 示例里的真实配置、`index.ts` 里过期的内部服务注释。
 
 ### 7. README 与问题清单的收尾
 
@@ -281,7 +309,7 @@ organize 还是把它写成了 **L3 事实**。结果同一件事在库里三种
 
 | # | 问题 | 状态 |
 |---|---|---|
-| 1 | seen 读了不用 | ❌ 未修（见上） |
+| 1 | seen 读了不用 | ✅ v0.3.0（v2 快照台账，三重相等才跳过） |
 | 2 | 候选归一化全等 | ✅ v0.2.3（剥摘录腔尾巴，不做模糊匹配） |
 | 3 | brief 自指污染 | ✅ 真宿主实测通过（按 id 跳过 + prompt 负面清单） |
 | 4 | README 自动注入说谎 | ✅ 真做了注入 + 文档改成实话 |

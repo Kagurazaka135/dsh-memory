@@ -23,6 +23,12 @@ export interface MemoryConfig {
     shard_threshold?: number;
     /** 是否允许分片（false = 永远用单个 facts.yaml）。 */
     enable_shard?: boolean;
+    /** 是否沉淀细节层（details/ + memory_detail）；false = 完全不沉淀，工具返回"细节层已关闭"。 */
+    enable_detail?: boolean;
+    /** 细节文档保留天数，默认 30；0 = 永不清理。 */
+    detail_retain_days?: number;
+    /** 单条工具结果收进细节的字数上限，默认 800。 */
+    detail_tool_result_max_chars?: number;
 }
 export declare const DEFAULT_CONFIG: MemoryConfig;
 /**

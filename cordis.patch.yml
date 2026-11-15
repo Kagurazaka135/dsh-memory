@@ -2,5 +2,5 @@
 # dsh ≥ 0.2.0-rc.2：装上后自动注册「记忆整理」定时任务（自动化任务页可见）；
 # 旧版本无 ctx.schedule 服务时自动降级为仅记忆工具，不报错。
 - insert:
-    - id: dsh-memory
-      name: 'dsh-memory'
+    - id: dsh-memory-kg
+      name: 'dsh-memory-kg'

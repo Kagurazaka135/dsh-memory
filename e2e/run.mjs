@@ -7,12 +7,15 @@
  *  3. L2 候选 + memory_promote 升格
  *  4. memory_organize：假 sessionQuery 喂会话 → 真 broker 归纳 → 只追加落盘
  *  5. 自动注册：假 sessions/schedule 服务 → 验 create/flush 参数与幂等
+ * 16. 细节层：工具事件沉淀 / v1 台账升级 / 幂等 / 增量 / dry_run 零落盘 / memory_detail
+ * 17. 细节清理：30 天未查删、被查豁免、detail_cleanup 日志
  *
  * 用临时 DSH_HOME，不碰真实 ~/.dsh。
  */
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -267,7 +270,6 @@ check('动态快照带真实记忆目录', contextText.includes(join(home, 'memo
 
 // ---------- 6. 资盘检查 ----------
 console.log('\n== 6. 落盘检查 ==')
-const { readdir } = await import('node:fs/promises')
 const root = join(home, 'memory')
 const files = await readdir(root)
 console.log('[e2e] memory 目录：', files.join(', '))
@@ -493,6 +495,241 @@ check('存量分裂被归并：pending 只剩 1 条', (candAfter.match(/^\s+stat
 check('被归并的那条标 merged 未删除', /^\s+status:\s*"?merged"?/m.test(candAfter))
 check('归并后计数累计到 2', /count: 2/.test(candAfter), candAfter.match(/count: \d+/g)?.join(','))
 check('归并去向写进 note', /已并入 cand-/.test(candAfter))
+
+// ---------- 16. 细节层（沉淀 / v1 台账升级 / 幂等 / 增量 / dry_run / memory_detail） ----------
+console.log('\n== 16. 细节层：原文级回查底稿 ==')
+const detailHome = await mkdtemp(join(tmpdir(), 'dsh-memory-detail-'))
+const detailRoot = join(detailHome, 'memory')
+const detailNow = Date.now()
+// 本地日期（与 store.localDate 同口径；UTC 的 ISO 串在凌晨会差一天）
+const _nowD = new Date()
+const e2eDate = `${_nowD.getFullYear()}-${String(_nowD.getMonth() + 1).padStart(2, '0')}-${String(_nowD.getDate()).padStart(2, '0')}`
+const daysAgo = (n) => {
+  const d = new Date(Date.now() - n * 24 * 60 * 60 * 1000)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
+
+// 一场"有判断"的会话：两条消息 + 一条工具事件 + 一条 status + 一条 reasoning-delta（后者不该进细节）
+let detailEvents = [
+  { type: 'user/message', time: detailNow - 50_000, data: { role: 'user', content: [{ type: 'text', text: '把细节回查的第一个改动落在 session-scan.ts，理由是它离事件流最近；排除了 store.ts（只管落盘）和 tools.ts（只管出口）。' }] } },
+  { type: 'assistant/message', time: detailNow - 40_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '结论：先改 session-scan.ts 加 captureDetail。理由与排除项如上。' }] } } },
+  // 真实形状（照抄 dsh-agent-loop appendToolCall/appendToolResult + dsh-llm createToolResultMessage，不许自造字段名）：一对成功
+  { type: 'tool/call', time: detailNow - 30_000, data: { turn: 1, step: 1, callId: 'call-1', name: 'read', arguments: { file_path: 'G:/code/x.ts' } } },
+  { type: 'tool/result', time: detailNow - 29_500, data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'call-1', source: { kind: 'tool', callId: 'call-1' }, content: [{ type: 'text', text: 'export const x = 1' }], isError: false } } },
+  // 一对失败
+  { type: 'tool/call', time: detailNow - 29_000, data: { turn: 1, step: 2, callId: 'call-2', name: 'read', arguments: { file_path: 'G:/nowhere.ts' } } },
+  { type: 'tool/result', time: detailNow - 28_500, data: { turn: 1, step: 2, message: { role: 'tool', toolCallId: 'call-2', source: { kind: 'tool', callId: 'call-2' }, content: [{ type: 'text', text: 'ENOENT: no such file or directory' }], isError: true } } },
+  // 实测旧版形状（本轮 PC 真机 JSONL 样本，session-a9aff981）：结果包在 tool-result 块里、
+  // isError 在块上、message 顶层无 toolCallId/isError —— 与新版形状并存，两种都必须取到结果
+  { type: 'tool/call', time: detailNow - 28_700, data: { turn: 1, step: 2, callId: 'call-3', name: 'read', arguments: { file_path: 'G:/code/dsh-memory/package.json' } } },
+  { type: 'tool/result', time: detailNow - 28_600, data: { turn: 1, step: 2, message: { role: 'user', source: { kind: 'tool', callId: 'call-3' }, content: [{ type: 'tool-result', toolCallId: 'call-3', isError: false, content: [{ type: 'text', text: '{"name": "dsh-memory-kg", "version": "0.3.0"}' }] }] } } },
+  // 真噪音（上一轮 PC 实测见过的斜杠风格 type）：白名单外 → 不渲染、进「未收录」注释
+  { type: 'step/start', time: detailNow - 28_000, data: {} },
+  { type: 'agent/inbox/spliced', time: detailNow - 27_900, data: {} },
+  { type: 'session-log-deepseek/delivery-accepted', time: detailNow - 27_800, data: {} },
+]
+const detailQuery = {
+  async listSessions() {
+    return [{ header: { id: 'sess-detail', createdAt: detailNow - 60_000, title: '修细节回查' }, live: false, persisted: true }]
+  },
+  async observeSession(_id) {
+    return { header: { id: 'sess-detail', createdAt: detailNow - 60_000, title: '修细节回查' }, events: detailEvents }
+  },
+}
+const ctx7 = new Context()
+new SystemPrompt(ctx7, {})
+new ToolRuntime(ctx7, {})
+ctx7.provide('sessionQuery', detailQuery)
+ctx7.provide('llm', fakeLlm)
+ctx7.provide('agentDefaultModel', fakeDefaultModel)
+await ctx7.plugin(pluginMod, { memory_dir: detailRoot, enable_schedule: false })
+await new Promise(resolve => setTimeout(resolve, 300))
+async function call7(name, args) {
+  toolSeq += 1
+  const result = await ctx7.tools.execute({ callId: CallId(`e2e-d-${toolSeq}`), name, arguments: args, signal })
+  return (result?.content ?? []).map(b => (b.type === 'text' ? (b.text ?? '') : '')).join('')
+}
+
+// F7：手写一个 v1 台账，整理不报错、之后文件变 v2
+await mkdir(detailRoot, { recursive: true })
+await writeFile(join(detailRoot, '.sessions.json'), JSON.stringify({ ids: ['a', 'b'] }), 'utf8')
+const first16 = await call7('memory_organize', {})
+console.log(first16)
+check('v1 台账升级：整理不报错', /整理完成/.test(first16))
+const seenParsed = JSON.parse(await readFile(join(detailRoot, '.sessions.json'), 'utf8'))
+check('台账升到 v2', seenParsed.version === 2 && Array.isArray(seenParsed.sessions), seenParsed.version)
+check('v1 旧条目保留且快照未知（events -1）', seenParsed.sessions.find(s => s.id === 'a')?.events === -1)
+check('新会话记了真快照', seenParsed.sessions.find(s => s.id === 'sess-detail')?.events === detailEvents.length)
+
+const detailDir = join(detailRoot, 'details')
+const detailDateDir = join(detailDir, e2eDate)
+check('details/ 按日期建目录', (await readdir(detailDir)).includes(e2eDate))
+const refFile = (await readdir(detailDateDir)).find(n => n.endsWith('.md'))
+check('第一次整理 details/ 有 1 个文件', refFile !== undefined)
+const ref = refFile.slice(0, -'.md'.length)
+check('ref 形如 YYYY-MM-DD-N', /^\d{4}-\d{2}-\d{2}-\d+$/.test(ref), ref)
+const docPath16 = join(detailDateDir, refFile)
+const doc16 = await readFile(docPath16, 'utf8')
+check('细节含 ## 用户 原文（不是摘要）', doc16.includes('## 用户') && doc16.includes('排除了 store.ts（只管落盘）'))
+check('细节含 ## 助手 段', doc16.includes('## 助手'))
+check('工具调用段带参数与配对结果（结果不单独起段）',
+  doc16.includes('## 工具 read · ') && doc16.includes('参数：{"file_path":"G:/code/x.ts"}') && doc16.includes('结果：export const x = 1'))
+check('失败结果标「结果（失败）：」且原文保留', doc16.includes('结果（失败）：ENOENT: no such file or directory'))
+check('## 工具 read 段落数 = 3（新版成功+新版失败+旧版成功）', (doc16.match(/^## 工具 read/gm) ?? []).length === 3, String((doc16.match(/^## 工具 read/gm) ?? []).length))
+check('实测旧版形状（tool-result 块）的结果也取到', doc16.includes('"name": "dsh-memory-kg"'))
+check('噪音段落 0 个（step/ agent/inbox session-log 等都不渲染）',
+  !/^## 工具 (step\/|turn\/|agent\/inbox|session-log|request\/|permission\/|sandbox\/|approval\/)/m.test(doc16) && !doc16.includes('## 工具 session-log-'))
+check('窗口内配对齐全，无孤儿结果段', !doc16.includes('## 结果（callId'))
+check('文末「未收录事件类型」注释出现且含 step/start',
+  doc16.includes('<!-- 未收录事件类型：') && doc16.includes('step/start'))
+check('文档头带只追加声明', doc16.includes('只追加') && doc16.includes(`ref ${ref}`))
+const index16 = await readFile(join(detailDir, '_index.yaml'), 'utf8')
+check('索引有 1 条', (index16.match(/^- ref:/gm) ?? []).length === 1)
+check('索引 ref 与文件一致', index16.includes(`"${ref}"`))
+check('索引带标题（宿主 header.title 优先）', index16.includes('修细节回查'))
+
+// 幂等：会话不变 → 不进模型、细节文件字节不变
+const doc16Before = doc16
+const index16Before = index16
+const second16 = await call7('memory_organize', {})
+check('第二次整理完成', /整理完成/.test(second16))
+check('第二次 sessions_scanned=0', /扫描会话 0 场/.test(second16), second16.split('\n')[0])
+check('第二次 sessions_skipped=1', /快照未变跳过 1 场/.test(second16))
+check('第二次细节文件字节不变', (await readFile(docPath16, 'utf8')) === doc16Before)
+check('第二次索引不变', (await readFile(join(detailDir, '_index.yaml'), 'utf8')) === index16Before)
+
+// 增量：会话追加事件 → 只有新增部分接在末尾，旧段落逐字不动
+detailEvents.push({ type: 'user/message', time: detailNow - 20_000, data: { role: 'user', content: [{ type: 'text', text: '再补一句：第二个要改 store.ts，理由是台账与细节索引的落盘函数都在它手里。' }] } })
+const third16 = await call7('memory_organize', {})
+check('增量整理完成且重新喂模型', /整理完成/.test(third16) && /扫描会话 1 场/.test(third16), third16.split('\n')[0])
+const doc16After = await readFile(docPath16, 'utf8')
+check('细节文件变大', doc16After.length > doc16Before.length)
+check('旧段落逐字未动（前缀一致 = 只追加）', doc16After.startsWith(doc16Before))
+check('新增内容在末尾', doc16After.includes('第二个要改 store.ts'))
+const index16After = await readFile(join(detailDir, '_index.yaml'), 'utf8')
+check('索引 events_seen 已更新', /events_seen: 12/.test(index16After), index16After.match(/events_seen: \d+/)?.[0])
+
+// dry_run：details/ 与 .sessions.json 零改动（前后 hash 比对）
+async function hashTree(rootDir, rel = '') {
+  const out = {}
+  for (const item of await readdir(rootDir, { withFileTypes: true })) {
+    const childRel = rel === '' ? item.name : `${rel}/${item.name}`
+    if (item.isDirectory()) Object.assign(out, await hashTree(join(rootDir, item.name), childRel))
+    else out[childRel] = sha256(await readFile(join(rootDir, item.name), 'utf8'))
+  }
+  return out
+}
+const hashesBefore = { details: await hashTree(detailDir), seen: sha256(await readFile(join(detailRoot, '.sessions.json'), 'utf8')) }
+const dry16 = await call7('memory_organize', { dry_run: true })
+check('dry_run 完成', /\[dry-run\]/.test(dry16))
+const hashesAfter = { details: await hashTree(detailDir), seen: sha256(await readFile(join(detailRoot, '.sessions.json'), 'utf8')) }
+check('dry_run 细节层零改动', JSON.stringify(hashesBefore.details) === JSON.stringify(hashesAfter.details))
+check('dry_run .sessions.json 零改动', hashesBefore.seen === hashesAfter.seen)
+
+// memory_detail：按 ref / 按 session / 按 query / 错 ref / 不存在的 ref / 空参
+const detRef = await call7('memory_detail', { ref })
+check('按 ref 取到整篇', detRef.includes('## 用户') && detRef.includes('派生细节'))
+const indexTouched = await readFile(join(detailDir, '_index.yaml'), 'utf8')
+check('查询打标 queried_count=1', /queried_count: 1/.test(indexTouched))
+check('queried_at 已写', /queried_at: "\d{4}-/.test(indexTouched))
+const detSession = await call7('memory_detail', { session: 'sess-detail' })
+check('按 session 取到同一文档', detSession.includes('## 用户'))
+const detQuery = await call7('memory_detail', { query: '排除' })
+check('按 query 搜到带 ref 摘录', detQuery.includes(`【${ref}】`) && detQuery.includes('排除'))
+const detBad = await call7('memory_detail', { ref: '9999-99-99-x' })
+check('错 ref 格式有可读提示（不拼路径）', detBad.includes('ref 格式不对'))
+const detMissing = await call7('memory_detail', { ref: '2099-01-01-9' })
+check('不存在的 ref 列出可用项帮纠错', detMissing.includes('没有这个 ref') && detMissing.includes(ref))
+const detEmpty = await call7('memory_detail', {})
+check('空参给用法提示', detEmpty.includes('ref') && detEmpty.includes('query'))
+
+// ---------- 17. 细节清理（pruneDetails：30 天未查删、被查豁免、detail_cleanup 日志） ----------
+console.log('\n== 17. 细节清理 ==')
+const oldDate = daysAgo(60)
+const oldRef1 = `${oldDate}-1`
+const oldRef2 = `${oldDate}-2`
+await mkdir(join(detailDir, oldDate), { recursive: true })
+await writeFile(join(detailDir, oldDate, `${oldRef1}.md`), `# 会话 sess-old-1 · ${oldDate} · ref ${oldRef1}\n\n## 用户\n旧的没被查过\n`, 'utf8')
+await writeFile(join(detailDir, oldDate, `${oldRef2}.md`), `# 会话 sess-old-2 · ${oldDate} · ref ${oldRef2}\n\n## 用户\n旧的被查过\n`, 'utf8')
+// 手工改索引（这是测试手段，不是改代码）：追加两条 60 天前的条目
+const indexPath17 = join(detailDir, '_index.yaml')
+const fab = (refId, title, queried) => [
+  `- ref: "${refId}"`,
+  `  session_id: "sess-${refId}"`,
+  `  date: "${oldDate}"`,
+  `  title: "${title}"`,
+  '  chars: 20',
+  '  events_seen: 3',
+  '  last_event_time: 0',
+  '  gaps: 0',
+  `  queried_count: ${queried}`,
+  '  queried_at: ""',
+].join('\n')
+await writeFile(indexPath17, `${(await readFile(indexPath17, 'utf8')).trimEnd()}\n${fab(oldRef1, '没被查过', 0)}\n${fab(oldRef2, '被查过', 2)}\n`, 'utf8')
+const pruneRun = await call7('memory_organize', {})
+check('清理运行完成', /整理完成/.test(pruneRun))
+check('没被查过的被删', !(await readFile(join(detailDir, oldDate, `${oldRef1}.md`), 'utf8').then(() => true).catch(() => false)))
+check('被查过的豁免保留', await readFile(join(detailDir, oldDate, `${oldRef2}.md`), 'utf8').then(() => true).catch(() => false))
+check('报告细节清理 1 个', /细节清理：删除 1 个/.test(pruneRun))
+const logDir17 = await readdir(join(detailRoot, 'log'))
+const logRaw17 = await readFile(join(detailRoot, 'log', `${e2eDate}.json`), 'utf8')
+check('log 出现 detail_cleanup', logRaw17.includes('detail_cleanup'))
+const cleanupLine = logRaw17.split('\n').find(l => l.includes('detail_cleanup')) ?? ''
+check('detail_cleanup 记 removed 与 retained_queried', cleanupLine.includes(oldRef1) && cleanupLine.includes(oldRef2))
+const indexAfterPrune = await readFile(indexPath17, 'utf8')
+check('清理后索引条目同步移除', !indexAfterPrune.includes(oldRef1))
+check('保留条目仍在索引', indexAfterPrune.includes(oldRef2))
+check('记忆本体不受清理影响（brief 仍在，details 之外无新增删除）',
+  (await readdir(detailRoot)).includes('brief.md') && !(await readdir(detailRoot)).includes('facts.yaml'))
+
+// ---------- 18. 配置项：detail_retain_days: 0 = 永不清理；enable_detail: false = 不读不写 ----------
+console.log('\n== 18. 细节层配置项 ==')
+const cfgHome = await mkdtemp(join(tmpdir(), 'dsh-memory-cfg-'))
+const cfgRoot = join(cfgHome, 'memory')
+const cfgCtx = new Context()
+new SystemPrompt(cfgCtx, {})
+new ToolRuntime(cfgCtx, {})
+cfgCtx.provide('llm', fakeLlm)
+cfgCtx.provide('agentDefaultModel', fakeDefaultModel)
+await cfgCtx.plugin(pluginMod, { memory_dir: cfgRoot, enable_schedule: false, detail_retain_days: 0 })
+await new Promise(resolve => setTimeout(resolve, 300))
+async function call8(name, args) {
+  toolSeq += 1
+  const result = await cfgCtx.tools.execute({ callId: CallId(`e2e-cfg-${toolSeq}`), name, arguments: args, signal })
+  return (result?.content ?? []).map(b => (b.type === 'text' ? (b.text ?? '') : '')).join('')
+}
+// 造一条 60 天前、未被查过的条目与文件
+const cfgOldDate = daysAgo(60)
+const cfgOldRef = `${cfgOldDate}-1`
+await mkdir(join(cfgRoot, 'details', cfgOldDate), { recursive: true })
+await writeFile(join(cfgRoot, 'details', cfgOldDate, `${cfgOldRef}.md`), `# 会话 old · ${cfgOldDate} · ref ${cfgOldRef}\n\n## 用户\n保留期 0 应该永不清\n`, 'utf8')
+await writeFile(join(cfgRoot, 'details', '_index.yaml'), `- ref: "${cfgOldRef}"\n  session_id: "sess-old"\n  date: "${cfgOldDate}"\n  title: "保留期 0"\n  chars: 20\n  events_seen: 3\n  last_event_time: 0\n  gaps: 0\n  queried_count: 0\n  queried_at: ""\n`, 'utf8')
+const cfgRun = await call8('memory_organize', {})
+check('retain_days=0：整理完成', /整理完成/.test(cfgRun))
+check('retain_days=0：60 天条目未被删', await readFile(join(cfgRoot, 'details', cfgOldDate, `${cfgOldRef}.md`), 'utf8').then(() => true).catch(() => false))
+const cfgLog = await readdir(join(cfgRoot, 'log')).catch(() => [])
+let cfgHasCleanup = false
+for (const name of cfgLog) {
+  const raw = await readFile(join(cfgRoot, 'log', name), 'utf8').catch(() => '')
+  if (raw.includes('detail_cleanup')) cfgHasCleanup = true
+}
+check('retain_days=0：无 detail_cleanup 日志', !cfgHasCleanup)
+
+// enable_detail: false → memory_detail 返回"细节层已关闭"，details/ 目录不出现
+const offHome = await mkdtemp(join(tmpdir(), 'dsh-memory-off-'))
+const offCtx = new Context()
+new SystemPrompt(offCtx, {})
+new ToolRuntime(offCtx, {})
+offCtx.provide('llm', fakeLlm)
+offCtx.provide('agentDefaultModel', fakeDefaultModel)
+await offCtx.plugin(pluginMod, { memory_dir: join(offHome, 'memory'), enable_schedule: false, enable_detail: false })
+await new Promise(resolve => setTimeout(resolve, 300))
+toolSeq += 1
+const offResult = await offCtx.tools.execute({ callId: CallId(`e2e-off-${toolSeq}`), name: 'memory_detail', arguments: { ref: '2026-11-16-1' }, signal })
+const offText = (offResult?.content ?? []).map(b => (b.type === 'text' ? (b.text ?? '') : '')).join('')
+check('enable_detail=false：memory_detail 返回"细节层已关闭"', offText.includes('细节层已关闭'), offText.slice(0, 60))
+check('enable_detail=false：details/ 目录不出现', !(await readdir(join(offHome, 'memory')).then(n => n.includes('details')).catch(() => false)))
 
 console.log(`\n[e2e] 汇总：${failures === 0 ? '全部通过 ✔' : `${failures} 项失败 ✘`}`)
 console.log(`[e2e] 临时 DSH_HOME 保留在：${home}`)
